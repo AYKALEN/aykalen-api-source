@@ -11,3 +11,12 @@ services:
     # Prepared personal readings (D.38): host folder, read-only, outside the image and the source mirror.
     volumes:
       - /srv/aykalen/readings:/data/readings:ro
+    # Live Guide (etap 6): /v1/app/guide is forwarded to the private aykalen-guide container on this
+    # network (deployed from aykalen-mobile, guide_service/deploy). This file creates the network.
+    networks:
+      - default
+      - aykalen
+
+networks:
+  aykalen:
+    name: aykalen

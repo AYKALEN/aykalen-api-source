@@ -13,11 +13,13 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, field_validator, model_validator
 from timezonefinder import TimezoneFinder
 
 import app_calculation
+import app_guide
 import app_readings
 
 from archetype_house import ruler_house_theme as archetype_ruler_house_theme
@@ -463,6 +465,8 @@ APP_CALC_TIMEOUT_S = float(os.getenv("APP_CALC_TIMEOUT_S", "60"))
 APP_CALC_PER_IP_PER_HOUR = int(os.getenv("APP_CALC_PER_IP_PER_HOUR", "30"))
 # Readings are a file lookup, cheaper than a calculation; own quota so they never use up calculations.
 APP_READINGS_PER_IP_PER_HOUR = int(os.getenv("APP_READINGS_PER_IP_PER_HOUR", "60"))
+# Guide answers are limited per access code by the Guide service; this only stops floods per network.
+APP_GUIDE_PER_IP_PER_HOUR = int(os.getenv("APP_GUIDE_PER_IP_PER_HOUR", "200"))
 
 _app_pool: ProcessPoolExecutor | None = None
 _app_pool_lock = threading.Lock()
@@ -471,6 +475,7 @@ _app_flight_lock = threading.Lock()
 _app_ip_hits: dict[str, deque] = {}
 _app_ip_lock = threading.Lock()
 _app_readings_hits: dict[str, deque] = {}
+_app_guide_hits: dict[str, deque] = {}
 _app_tz: TimezoneFinder | None = None
 
 
@@ -687,6 +692,50 @@ def post_app_readings(facts: app_readings.ReadingsFacts, request: Request):
                             headers={"Cache-Control": "no-store"})
     return JSONResponse(content={"schema_version": "aykalen-app-readings-1", "readings": readings},
                         headers={"Cache-Control": "no-store"})
+
+
+def _guide_reply(status: int, data: bytes) -> Response:
+    return Response(content=data, status_code=status, media_type="application/json",
+                    headers={"Cache-Control": "no-store"})
+
+
+def _guide_rate_limited(request: Request) -> Response | None:
+    wait = _app_rate_limited(_app_client_key(request), time.monotonic(), _app_guide_hits, APP_GUIDE_PER_IP_PER_HOUR)
+    if not wait:
+        return None
+    logger.info("app guide rate-limited")
+    return JSONResponse(status_code=429, content={"error": "rate_limit"},
+                        headers={"Cache-Control": "no-store", "Retry-After": str(wait)})
+
+
+@app.post("/v1/app/guide")
+async def post_app_guide(request: Request):
+    """One Guide question from the app (etap 6), passed to the private Guide service unchanged.
+
+    The body (question, recent messages, chart facts, local dates) and the access code in the
+    Authorization header are neither logged nor kept here; see app_guide.
+    """
+    if limited := _guide_rate_limited(request):
+        return limited
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > app_guide.MAX_BODY_BYTES:
+        return _guide_reply(413, b'{"error":"too_large"}')
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > app_guide.MAX_BODY_BYTES:
+            return _guide_reply(413, b'{"error":"too_large"}')
+    return _guide_reply(*await run_in_threadpool(
+        app_guide.forward, "POST", "/guide/ask", body, request.headers.get("authorization")))
+
+
+@app.get("/v1/app/guide/credits")
+async def get_app_guide_credits(request: Request):
+    """Credits left for the access code in the Authorization header (etap 6)."""
+    if limited := _guide_rate_limited(request):
+        return limited
+    return _guide_reply(*await run_in_threadpool(
+        app_guide.forward, "GET", "/guide/credits", None, request.headers.get("authorization")))
 
 
 @app.post("/v1/app/candidates")
