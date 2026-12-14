@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from timezonefinder import TimezoneFinder
 
 import app_calculation
+import app_readings
 
 from archetype_house import ruler_house_theme as archetype_ruler_house_theme
 from engine import ChartData
@@ -460,6 +461,8 @@ APP_RATE = "Too many calculations from this network. Try again later."
 APP_CALC_MAX_IN_FLIGHT = int(os.getenv("APP_CALC_MAX_IN_FLIGHT", "2"))
 APP_CALC_TIMEOUT_S = float(os.getenv("APP_CALC_TIMEOUT_S", "60"))
 APP_CALC_PER_IP_PER_HOUR = int(os.getenv("APP_CALC_PER_IP_PER_HOUR", "30"))
+# Readings are a file lookup, cheaper than a calculation; own quota so they never use up calculations.
+APP_READINGS_PER_IP_PER_HOUR = int(os.getenv("APP_READINGS_PER_IP_PER_HOUR", "60"))
 
 _app_pool: ProcessPoolExecutor | None = None
 _app_pool_lock = threading.Lock()
@@ -467,6 +470,7 @@ _app_in_flight = 0
 _app_flight_lock = threading.Lock()
 _app_ip_hits: dict[str, deque] = {}
 _app_ip_lock = threading.Lock()
+_app_readings_hits: dict[str, deque] = {}
 _app_tz: TimezoneFinder | None = None
 
 
@@ -516,20 +520,23 @@ def _app_client_key(request: Request) -> str | None:
     return forwarded[-1] if forwarded else None
 
 
-def _app_rate_limited(key: str | None, now: float) -> int:
-    """Seconds to wait when this client used up its hourly calculations, else 0."""
-    if key is None or APP_CALC_PER_IP_PER_HOUR <= 0:
+def _app_rate_limited(key: str | None, now: float, table: dict[str, deque] | None = None,
+                      limit: int | None = None) -> int:
+    """Seconds to wait when this client used up its hourly quota (calculations by default), else 0."""
+    table = _app_ip_hits if table is None else table
+    limit = APP_CALC_PER_IP_PER_HOUR if limit is None else limit
+    if key is None or limit <= 0:
         return 0
     with _app_ip_lock:
-        hits = _app_ip_hits.setdefault(key, deque())
+        hits = table.setdefault(key, deque())
         while hits and now - hits[0] >= 3600:
             hits.popleft()
-        if len(hits) >= APP_CALC_PER_IP_PER_HOUR:
+        if len(hits) >= limit:
             return int(3600 - (now - hits[0])) + 1
         hits.append(now)
-        if len(_app_ip_hits) > 10000:  # bound memory: drop clients with no hits in the window
-            for k in [k for k, v in _app_ip_hits.items() if not v or now - v[-1] >= 3600]:
-                _app_ip_hits.pop(k, None)
+        if len(table) > 10000:  # bound memory: drop clients with no hits in the window
+            for k in [k for k, v in table.items() if not v or now - v[-1] >= 3600]:
+                table.pop(k, None)
         return 0
 
 
@@ -657,6 +664,29 @@ async def post_app_calculation(req: AppCalculationRequest, request: Request):
         },
         headers={"Cache-Control": "no-store"},
     )
+
+
+APP_READINGS_RATE = "Too many requests from this network. Try again later."
+
+
+@app.post("/v1/app/readings")
+def post_app_readings(facts: app_readings.ReadingsFacts, request: Request):
+    """Prepared personal readings for a chart configuration (D.38), or 404 when there are none.
+
+    The body holds only calculated facts (signs, houses, period lords); no birth data. Neither the
+    facts nor the key are logged. A file lookup, run in FastAPI's thread pool.
+    """
+    wait = _app_rate_limited(_app_client_key(request), time.monotonic(),
+                             _app_readings_hits, APP_READINGS_PER_IP_PER_HOUR)
+    if wait:
+        logger.info("app readings rate-limited")
+        return _app_error(429, APP_READINGS_RATE, retry_after=wait)
+    readings = app_readings.lookup(app_readings.readings_key(facts))
+    if readings is None:
+        return JSONResponse(status_code=404, content={"detail": "No readings for this map."},
+                            headers={"Cache-Control": "no-store"})
+    return JSONResponse(content={"schema_version": "aykalen-app-readings-1", "readings": readings},
+                        headers={"Cache-Control": "no-store"})
 
 
 @app.post("/v1/app/candidates")

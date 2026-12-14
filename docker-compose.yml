@@ -8,3 +8,6 @@ services:
       - PYTHONUNBUFFERED=1
     env_file:
       - .env
+    # Prepared personal readings (D.38): host folder, read-only, outside the image and the source mirror.
+    volumes:
+      - /srv/aykalen/readings:/data/readings:ro
