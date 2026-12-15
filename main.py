@@ -467,6 +467,7 @@ APP_CALC_PER_IP_PER_HOUR = int(os.getenv("APP_CALC_PER_IP_PER_HOUR", "30"))
 APP_READINGS_PER_IP_PER_HOUR = int(os.getenv("APP_READINGS_PER_IP_PER_HOUR", "60"))
 # Guide answers are limited per access code by the Guide service; this only stops floods per network.
 APP_GUIDE_PER_IP_PER_HOUR = int(os.getenv("APP_GUIDE_PER_IP_PER_HOUR", "200"))
+APP_GUIDE_REPORTS_PER_IP_PER_HOUR = int(os.getenv("APP_GUIDE_REPORTS_PER_IP_PER_HOUR", "10"))
 
 _app_pool: ProcessPoolExecutor | None = None
 _app_pool_lock = threading.Lock()
@@ -476,6 +477,7 @@ _app_ip_hits: dict[str, deque] = {}
 _app_ip_lock = threading.Lock()
 _app_readings_hits: dict[str, deque] = {}
 _app_guide_hits: dict[str, deque] = {}
+_app_guide_report_hits: dict[str, deque] = {}
 _app_tz: TimezoneFinder | None = None
 
 
@@ -727,6 +729,31 @@ async def post_app_guide(request: Request):
             return _guide_reply(413, b'{"error":"too_large"}')
     return _guide_reply(*await run_in_threadpool(
         app_guide.forward, "POST", "/guide/ask", body, request.headers.get("authorization")))
+
+
+@app.post("/v1/app/guide/report")
+async def post_app_guide_report(request: Request):
+    """A report of one Guide answer (Google Play rule on AI content), passed to the Guide service.
+
+    No access code is forwarded: the report holds only the answer, its question, the mode and the
+    reason, which the Guide service keeps for 90 days. The client IP is used here only for the
+    hourly limit, in memory; it is neither logged nor forwarded.
+    """
+    wait = _app_rate_limited(_app_client_key(request), time.monotonic(), _app_guide_report_hits,
+                             APP_GUIDE_REPORTS_PER_IP_PER_HOUR)
+    if wait:
+        logger.info("app guide report rate-limited")
+        return JSONResponse(status_code=429, content={"error": "rate_limit"},
+                            headers={"Cache-Control": "no-store", "Retry-After": str(wait)})
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > app_guide.MAX_BODY_BYTES:
+        return _guide_reply(413, b'{"error":"too_large"}')
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > app_guide.MAX_BODY_BYTES:
+            return _guide_reply(413, b'{"error":"too_large"}')
+    return _guide_reply(*await run_in_threadpool(app_guide.forward, "POST", "/guide/report", body, None))
 
 
 @app.get("/v1/app/guide/credits")

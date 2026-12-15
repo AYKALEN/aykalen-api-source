@@ -3,7 +3,8 @@
 The Guide itself (instructions to the model, model calls, tester access codes and the cost ledger)
 runs in a separate private container, ``aykalen-guide``, on the VPS Docker network ``aykalen``.
 This module only passes the app's request on and the answer back: it does not read, log or keep
-the body, the access code or the answer.
+the body, the access code or the answer. Reports of answers (``/v1/app/guide/report``) are passed
+on the same way, without any access code.
 """
 from __future__ import annotations
 
