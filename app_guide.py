@@ -5,11 +5,18 @@ runs in a separate private container, ``aykalen-guide``, on the VPS Docker netwo
 This module only passes the app's request on and the answer back: it does not read, log or keep
 the body, the access code or the answer. Reports of answers (``/v1/app/guide/report``) are passed
 on the same way, without any access code.
+
+The free profile's personal texts (``/v1/app/profile``, etap 5a) are written by the same service.
+For its daily limit of new profiles per caller, the service gets ``client_key``: a hash of the
+caller's address with a random salt made when this process starts, so it cannot be traced back
+to the address and does not match across restarts.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import secrets
 import urllib.error
 import urllib.request
 
@@ -19,17 +26,26 @@ MAX_REPLY_BYTES = 256 * 1024
 # Below the reverse proxy's 60 s read timeout; the Guide gives the model 50 s.
 TIMEOUT_S = 58
 UNAVAILABLE = b'{"error":"unavailable"}'
+_SALT = secrets.token_bytes(32)
 
 # No proxies from the environment: the request goes straight to the container.
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def forward(method: str, path: str, body: bytes | None, authorization: str | None) -> tuple[int, bytes]:
+def client_key(address: str | None) -> str | None:
+    """Salted SHA-256 of the caller's address (this process only); None without an address."""
+    return hashlib.sha256(_SALT + address.encode()).hexdigest() if address else None
+
+
+def forward(method: str, path: str, body: bytes | None, authorization: str | None,
+            client: str | None = None) -> tuple[int, bytes]:
     """Status and JSON body from the Guide service; 503 ``unavailable`` when it cannot be reached
     or does not answer with a JSON object."""
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if authorization and len(authorization) <= 100:
         headers["Authorization"] = authorization
+    if client:
+        headers["X-Client-Key"] = client
     request = urllib.request.Request(GUIDE_URL + path, data=body if method == "POST" else None,
                                      method=method, headers=headers)
     try:
