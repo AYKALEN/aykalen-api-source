@@ -765,11 +765,14 @@ async def post_app_profile(request: Request):
     """The free profile's personal texts (etap 5a), passed to the Guide service, which returns the
     texts already written for these chart facts and writes the missing ones in the background.
 
-    The body holds chart facts only (signs, houses, period lords and the current chapter). It is
-    neither logged nor kept here. The client IP is used for the hourly limit in memory and reaches
-    the service only as a salted hash (app_guide.client_key) for its daily limit of new profiles.
-    A tester access code in the Authorization header is passed on: until the app and the privacy
-    policy use this route, the service answers only requests with a code.
+    The body holds chart facts only: signs, houses, period lords and the current chapter, plus the
+    natal detail (natal-detail-1): planets close to the Sun or to each other and, with an exact
+    birth time, the lunar mansions of the rising sign, the Moon and the rising ruler, and the
+    planetary periods lived so far with the age at which each began. No birth date, time, place or
+    planet degrees. It is neither logged nor kept here. The client IP is used for the hourly limit
+    in memory and reaches the service only as a salted hash (app_guide.client_key) for its daily
+    limit of new profiles. The app and the privacy policy use this route, so the service answers
+    every request; a tester access code in the Authorization header, if any, is passed on.
     """
     address = _app_client_key(request)
     wait = _app_rate_limited(address, time.monotonic(), _app_profile_hits, APP_PROFILE_PER_IP_PER_HOUR)
