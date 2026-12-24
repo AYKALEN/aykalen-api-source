@@ -7,7 +7,8 @@ the body, the access code or the answer. Reports of answers (``/v1/app/guide/rep
 on the same way, without any access code.
 
 The free profile's personal texts (``/v1/app/profile``, etap 5a) are written by the same service.
-For its daily limit of new profiles per caller, the service gets ``client_key``: a hash of the
+For its daily limits of new profiles and of new free Guide keys (``/v1/app/guide``) per caller,
+the service gets ``client_key``: a hash of the
 caller's address with a random salt made when this process starts, so it cannot be traced back
 to the address and does not match across restarts.
 """

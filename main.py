@@ -718,8 +718,10 @@ def _guide_rate_limited(request: Request) -> Response | None:
 async def post_app_guide(request: Request):
     """One Guide question from the app (etap 6), passed to the private Guide service unchanged.
 
-    The body (question, recent messages, chart facts, local dates) and the access code in the
-    Authorization header are neither logged nor kept here; see app_guide.
+    The body (question, recent messages, chart facts, local dates) and the access code or free
+    Guide key in the Authorization header are neither logged nor kept here; see app_guide. The
+    client IP reaches the service only as a salted hash (app_guide.client_key), for its daily
+    limit of new free Guide keys per caller.
     """
     if limited := _guide_rate_limited(request):
         return limited
@@ -732,7 +734,8 @@ async def post_app_guide(request: Request):
         if len(body) > app_guide.MAX_BODY_BYTES:
             return _guide_reply(413, b'{"error":"too_large"}')
     return _guide_reply(*await run_in_threadpool(
-        app_guide.forward, "POST", "/guide/ask", body, request.headers.get("authorization")))
+        app_guide.forward, "POST", "/guide/ask", body, request.headers.get("authorization"),
+        app_guide.client_key(_app_client_key(request))))
 
 
 @app.post("/v1/app/guide/report")
