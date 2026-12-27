@@ -62,7 +62,7 @@ app.add_middleware(
 
 # Shown to the visitor as-is (the frontend renders `detail`). Details go to the server log only,
 # and never the birth data itself.
-MAP_ERROR = "Could not compute the map for these details."
+MAP_ERROR = "Could not compute your Hidden Pattern for these details."
 
 ZODIAC_PL_TO_EN = {
     "Baran": "Aries",
