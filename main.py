@@ -21,6 +21,7 @@ from timezonefinder import TimezoneFinder
 import app_calculation
 import app_guide
 import app_readings
+import app_vargas
 
 from archetype_house import ruler_house_theme as archetype_ruler_house_theme
 from engine import ChartData
@@ -454,8 +455,8 @@ def source():
 
 # --- Mobile app: full calculation ---------------------------------------------------------------
 # One engine run takes seconds, so it runs in a single separate worker process: the site's
-# /first-map keeps its own CPU time. At most APP_CALC_MAX_IN_FLIGHT requests are accepted at once
-# (one running, the rest queued); more get 503 + Retry-After. Birth data is never logged.
+# /first-map keeps its own CPU time. At most APP_CALC_MAX_IN_FLIGHT requests of each kind are accepted
+# at once (one running, the rest queued); more get 503 + Retry-After. Birth data is never logged.
 
 APP_ERROR = "Could not calculate the map for these details."
 APP_BUSY = "Calculation capacity is temporarily unavailable."
@@ -474,9 +475,12 @@ APP_PROFILE_PER_IP_PER_HOUR = int(os.getenv("APP_PROFILE_PER_IP_PER_HOUR", "120"
 
 _app_pool: ProcessPoolExecutor | None = None
 _app_pool_lock = threading.Lock()
-_app_in_flight = 0
+# Accepted at the moment, per kind: the divisional charts (well under a second of work) never take the
+# places, or the hourly quota, of the calculation itself.
+_app_in_flight = {"calculation": 0, "vargas": 0}
 _app_flight_lock = threading.Lock()
 _app_ip_hits: dict[str, deque] = {}
+_app_vargas_hits: dict[str, deque] = {}
 _app_ip_lock = threading.Lock()
 _app_readings_hits: dict[str, deque] = {}
 _app_guide_hits: dict[str, deque] = {}
@@ -607,9 +611,9 @@ def _app_birth_time(req: AppCalculationRequest) -> tuple[str, str]:
     return resolve_birth_time("unknown")
 
 
-@app.post("/v1/app/calculation")
-async def post_app_calculation(req: AppCalculationRequest, request: Request):
-    global _app_in_flight
+async def _app_run(req: AppCalculationRequest, request: Request, compute, kind: str = "calculation") -> JSONResponse | tuple[dict, str, str]:
+    """Runs ``compute`` for this birth in the worker: (result, time_precision, timezone), or the error
+    answer. Each kind has its own places in the queue and its own hourly quota; the worker is shared."""
     try:
         birth_time, time_precision = _app_birth_time(req)
     except ValueError:
@@ -621,26 +625,26 @@ async def post_app_calculation(req: AppCalculationRequest, request: Request):
 
     # Admission first, so "busy" answers do not use up the client's hourly calculations.
     with _app_flight_lock:
-        if _app_in_flight >= APP_CALC_MAX_IN_FLIGHT:
+        if _app_in_flight[kind] >= APP_CALC_MAX_IN_FLIGHT:
             logger.info("app calculation busy")
             return _app_error(503, APP_BUSY, retry_after=10)
-        _app_in_flight += 1
+        _app_in_flight[kind] += 1
     try:
-        wait = _app_rate_limited(_app_client_key(request), time.monotonic())
+        wait = _app_rate_limited(_app_client_key(request), time.monotonic(), table=_app_vargas_hits if kind == "vargas" else None)
         if wait:
             logger.info("app calculation rate-limited")
             return _app_error(429, APP_RATE, retry_after=wait)
         tz_name = _app_timezone(req.lat, req.lng)
         pool = _app_executor()
         try:
-            future = pool.submit(app_calculation.compute, req.date, birth_time, tz_name, req.lat, req.lng)
+            future = pool.submit(compute, req.date, birth_time, tz_name, req.lat, req.lng)
         except (BrokenProcessPool, RuntimeError):
             # The worker died while idle, or another request is restarting it right now.
             logger.error("app calculation worker unavailable; restarting the pool")
             _app_discard_executor(pool)
             return _app_error(503, APP_BUSY, retry_after=10)
         try:
-            calculation = await asyncio.wait_for(asyncio.wrap_future(future), APP_CALC_TIMEOUT_S)
+            result = await asyncio.wait_for(asyncio.wrap_future(future), APP_CALC_TIMEOUT_S)
         except asyncio.TimeoutError:
             logger.error("app calculation timed out; restarting the worker")
             _app_discard_executor(pool)
@@ -664,8 +668,16 @@ async def post_app_calculation(req: AppCalculationRequest, request: Request):
             return _app_error(500, APP_ERROR)
     finally:
         with _app_flight_lock:
-            _app_in_flight -= 1
+            _app_in_flight[kind] -= 1
+    return result, time_precision, tz_name
 
+
+@app.post("/v1/app/calculation")
+async def post_app_calculation(req: AppCalculationRequest, request: Request):
+    done = await _app_run(req, request, app_calculation.compute)
+    if isinstance(done, JSONResponse):
+        return done
+    calculation, time_precision, tz_name = done
     return JSONResponse(
         content={
             "schema_version": "aykalen-app-calculation-1",
@@ -675,6 +687,19 @@ async def post_app_calculation(req: AppCalculationRequest, request: Request):
         },
         headers={"Cache-Control": "no-store"},
     )
+
+
+@app.post("/v1/app/vargas")
+async def post_app_vargas(req: AppCalculationRequest, request: Request):
+    """Divisional charts D1-D60 (signs) and how many minutes each rising sign holds around the birth
+    time. Same birth fields as /v1/app/calculation; which charts may show houses for a given source
+    of the birth time is decided in the app."""
+    done = await _app_run(req, request, app_vargas.compute, "vargas")
+    if isinstance(done, JSONResponse):
+        return done
+    vargas, time_precision, _ = done
+    return JSONResponse(content={"schema_version": "aykalen-app-vargas-1", "time_precision": time_precision, "vargas": vargas},
+                        headers={"Cache-Control": "no-store"})
 
 
 APP_READINGS_RATE = "Too many requests from this network. Try again later."
