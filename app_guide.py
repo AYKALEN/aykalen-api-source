@@ -11,6 +11,9 @@ For its daily limits of new profiles and of new free Guide keys (``/v1/app/guide
 the service gets ``client_key``: a hash of the
 caller's address with a random salt made when this process starts, so it cannot be traced back
 to the address and does not match across restarts.
+
+The paid version (``/v1/app/full``, ``/v1/app/purchase``) is answered by the same service: it alone
+knows what was bought, and it alone asks Google Play about a purchase.
 """
 from __future__ import annotations
 

@@ -472,6 +472,10 @@ APP_GUIDE_REPORTS_PER_IP_PER_HOUR = int(os.getenv("APP_GUIDE_REPORTS_PER_IP_PER_
 # The app asks every few seconds while personal texts are being written; new profiles per caller
 # are limited per day by the Guide service itself.
 APP_PROFILE_PER_IP_PER_HOUR = int(os.getenv("APP_PROFILE_PER_IP_PER_HOUR", "120"))
+# The same for the full version's texts: a whole year can take ten minutes, asked for every 5 seconds.
+APP_FULL_PER_IP_PER_HOUR = int(os.getenv("APP_FULL_PER_IP_PER_HOUR", "300"))
+# A buyer's app asks once when it is opened, and sends a purchase after buying or restoring.
+APP_PURCHASE_PER_IP_PER_HOUR = int(os.getenv("APP_PURCHASE_PER_IP_PER_HOUR", "120"))
 
 _app_pool: ProcessPoolExecutor | None = None
 _app_pool_lock = threading.Lock()
@@ -486,6 +490,8 @@ _app_readings_hits: dict[str, deque] = {}
 _app_guide_hits: dict[str, deque] = {}
 _app_guide_report_hits: dict[str, deque] = {}
 _app_profile_hits: dict[str, deque] = {}
+_app_full_hits: dict[str, deque] = {}
+_app_purchase_hits: dict[str, deque] = {}
 _app_tz: TimezoneFinder | None = None
 
 
@@ -730,13 +736,29 @@ def _guide_reply(status: int, data: bytes) -> Response:
                     headers={"Cache-Control": "no-store"})
 
 
-def _guide_rate_limited(request: Request) -> Response | None:
-    wait = _app_rate_limited(_app_client_key(request), time.monotonic(), _app_guide_hits, APP_GUIDE_PER_IP_PER_HOUR)
+def _guide_rate_limited(request: Request, name: str = "guide", hits: dict[str, deque] | None = None,
+                        limit: int | None = None) -> Response | None:
+    """429 when this network used up its hourly quota of the route (Guide questions by default)."""
+    wait = _app_rate_limited(_app_client_key(request), time.monotonic(), _app_guide_hits if hits is None else hits,
+                             APP_GUIDE_PER_IP_PER_HOUR if limit is None else limit)
     if not wait:
         return None
-    logger.info("app guide rate-limited")
+    logger.info("app %s rate-limited", name)
     return JSONResponse(status_code=429, content={"error": "rate_limit"},
                         headers={"Cache-Control": "no-store", "Retry-After": str(wait)})
+
+
+async def _guide_body(request: Request) -> bytes | Response:
+    """The request's body, or 413 when it is larger than the Guide service takes."""
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > app_guide.MAX_BODY_BYTES:
+        return _guide_reply(413, b'{"error":"too_large"}')
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > app_guide.MAX_BODY_BYTES:
+            return _guide_reply(413, b'{"error":"too_large"}')
+    return body
 
 
 @app.post("/v1/app/guide")
@@ -750,14 +772,9 @@ async def post_app_guide(request: Request):
     """
     if limited := _guide_rate_limited(request):
         return limited
-    declared = request.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > app_guide.MAX_BODY_BYTES:
-        return _guide_reply(413, b'{"error":"too_large"}')
-    body = b""
-    async for chunk in request.stream():
-        body += chunk
-        if len(body) > app_guide.MAX_BODY_BYTES:
-            return _guide_reply(413, b'{"error":"too_large"}')
+    body = await _guide_body(request)
+    if isinstance(body, Response):
+        return body
     return _guide_reply(*await run_in_threadpool(
         app_guide.forward, "POST", "/guide/ask", body, request.headers.get("authorization"),
         app_guide.client_key(_app_client_key(request))))
@@ -771,20 +788,11 @@ async def post_app_guide_report(request: Request):
     reason, which the Guide service keeps for 90 days. The client IP is used here only for the
     hourly limit, in memory; it is neither logged nor forwarded.
     """
-    wait = _app_rate_limited(_app_client_key(request), time.monotonic(), _app_guide_report_hits,
-                             APP_GUIDE_REPORTS_PER_IP_PER_HOUR)
-    if wait:
-        logger.info("app guide report rate-limited")
-        return JSONResponse(status_code=429, content={"error": "rate_limit"},
-                            headers={"Cache-Control": "no-store", "Retry-After": str(wait)})
-    declared = request.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > app_guide.MAX_BODY_BYTES:
-        return _guide_reply(413, b'{"error":"too_large"}')
-    body = b""
-    async for chunk in request.stream():
-        body += chunk
-        if len(body) > app_guide.MAX_BODY_BYTES:
-            return _guide_reply(413, b'{"error":"too_large"}')
+    if limited := _guide_rate_limited(request, "guide report", _app_guide_report_hits, APP_GUIDE_REPORTS_PER_IP_PER_HOUR):
+        return limited
+    body = await _guide_body(request)
+    if isinstance(body, Response):
+        return body
     return _guide_reply(*await run_in_threadpool(app_guide.forward, "POST", "/guide/report", body, None))
 
 
@@ -802,23 +810,60 @@ async def post_app_profile(request: Request):
     limit of new profiles. The app and the privacy policy use this route, so the service answers
     every request; a tester access code in the Authorization header, if any, is passed on.
     """
-    address = _app_client_key(request)
-    wait = _app_rate_limited(address, time.monotonic(), _app_profile_hits, APP_PROFILE_PER_IP_PER_HOUR)
-    if wait:
-        logger.info("app profile rate-limited")
-        return JSONResponse(status_code=429, content={"error": "rate_limit"},
-                            headers={"Cache-Control": "no-store", "Retry-After": str(wait)})
-    declared = request.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > app_guide.MAX_BODY_BYTES:
-        return _guide_reply(413, b'{"error":"too_large"}')
-    body = b""
-    async for chunk in request.stream():
-        body += chunk
-        if len(body) > app_guide.MAX_BODY_BYTES:
-            return _guide_reply(413, b'{"error":"too_large"}')
+    if limited := _guide_rate_limited(request, "profile", _app_profile_hits, APP_PROFILE_PER_IP_PER_HOUR):
+        return limited
+    body = await _guide_body(request)
+    if isinstance(body, Response):
+        return body
     return _guide_reply(*await run_in_threadpool(
         app_guide.forward, "POST", "/guide/profile", body, request.headers.get("authorization"),
-        app_guide.client_key(address)))
+        app_guide.client_key(_app_client_key(request))))
+
+
+@app.post("/v1/app/full")
+async def post_app_full(request: Request):
+    """The full version's personal texts, passed to the Guide service, which returns the ones already
+    written for these chart facts and writes the missing ones in the background.
+
+    The body holds the same chart facts as /v1/app/profile, for the whole year, and the names of the
+    texts the phone already has; no birth date, time or place. The Authorization header carries the
+    phone's own random key or a tester access code, which prove the full version. Neither is logged
+    nor kept here, and the caller's address is used only for the hourly limit in memory.
+    """
+    if limited := _guide_rate_limited(request, "full", _app_full_hits, APP_FULL_PER_IP_PER_HOUR):
+        return limited
+    body = await _guide_body(request)
+    if isinstance(body, Response):
+        return body
+    return _guide_reply(*await run_in_threadpool(
+        app_guide.forward, "POST", "/guide/full", body, request.headers.get("authorization")))
+
+
+@app.get("/v1/app/purchase")
+async def get_app_purchase(request: Request):
+    """Whether the full version is for sale and, with the phone's own random key in the Authorization
+    header, what was bought on this phone. Answered by the Guide service."""
+    if limited := _guide_rate_limited(request, "purchase", _app_purchase_hits, APP_PURCHASE_PER_IP_PER_HOUR):
+        return limited
+    return _guide_reply(*await run_in_threadpool(
+        app_guide.forward, "GET", "/guide/purchase", None, request.headers.get("authorization")))
+
+
+@app.post("/v1/app/purchase")
+async def post_app_purchase(request: Request):
+    """A purchase from Google Play, passed to the Guide service, which checks it with Google.
+
+    The body holds the product's name and Google's purchase token; the Authorization header the
+    phone's own random key. Neither is logged nor kept here, and the caller's address is used only
+    for the hourly limit in memory.
+    """
+    if limited := _guide_rate_limited(request, "purchase", _app_purchase_hits, APP_PURCHASE_PER_IP_PER_HOUR):
+        return limited
+    body = await _guide_body(request)
+    if isinstance(body, Response):
+        return body
+    return _guide_reply(*await run_in_threadpool(
+        app_guide.forward, "POST", "/guide/purchase", body, request.headers.get("authorization")))
 
 
 @app.get("/v1/app/guide/credits")
