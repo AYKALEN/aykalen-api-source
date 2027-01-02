@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import multiprocessing
 import os
@@ -22,6 +23,7 @@ import app_calculation
 import app_guide
 import app_readings
 import app_vargas
+import life_period
 
 from archetype_house import ruler_house_theme as archetype_ruler_house_theme
 from engine import ChartData
@@ -94,6 +96,8 @@ async def _validation_error(request: Request, exc: RequestValidationError):
     logger.info("request validation failed: fields=%s", fields)
     if request.url.path.startswith("/v1/app/"):
         return _app_error(422, APP_ERROR)
+    if request.url.path == "/life-period":
+        return _app_error(422, PERIOD_ERROR)
     return JSONResponse(status_code=422, content={"detail": MAP_ERROR})
 
 
@@ -910,3 +914,68 @@ def post_app_candidates(req: AppCalculationRequest, request: Request):
         },
         headers={"Cache-Control": "no-store"},
     )
+
+
+# --- "Your current life period" on the site's result page -----------------------------------------
+
+PERIOD_ERROR = "Could not calculate your life period for these details."
+PERIOD_UNAVAILABLE = "Your life period is not available right now."
+# The page asks every few seconds while the note is being written, about six times for one note. New
+# notes per caller and day, and what they may cost, are limited by the Guide service itself.
+PERIOD_PER_IP_PER_HOUR = int(os.getenv("PERIOD_PER_IP_PER_HOUR", "200"))
+_period_hits: dict[str, deque] = {}
+
+
+class LifePeriodRequest(BaseModel):
+    date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    time: str = Field(..., max_length=8, description="HH:MM or HH:MM:SS; only an exact birth time")
+    lat: float = Field(..., ge=-90, le=90)
+    lng: float = Field(..., ge=-180, le=180)
+
+    @field_validator("date")
+    @classmethod
+    def _real_date(cls, v: str) -> str:
+        if not 1900 <= date.fromisoformat(v).year <= date.today().year:
+            raise ValueError("date out of range")
+        return v
+
+    @field_validator("time")
+    @classmethod
+    def _real_time(cls, v: str) -> str:
+        v = _check_time(v, allow_hhmm=True)
+        return f"{v}:00" if len(v) == 5 else v
+
+
+@app.post("/life-period")
+def post_life_period(req: LifePeriodRequest, request: Request):
+    """The sub-period of life a person is in now, with a short note written by the Guide service.
+
+    The Guide gets only what the note is written from: the signs of the natal chart and which planets
+    rule the periods. Never the birth details or the dates. Nothing is logged or kept here. The answer
+    does not wait for the writing: the page asks again while "status" is "writing". When the notes are
+    switched off in the Guide service (PERIOD_ACCESS), the whole route answers 503.
+    """
+    client = _app_client_key(request)
+    wait = _app_rate_limited(client, time.monotonic(), _period_hits, PERIOD_PER_IP_PER_HOUR)
+    if wait:
+        logger.info("life period rate-limited")
+        return _app_error(429, APP_RATE, retry_after=wait)
+    try:
+        found = life_period.find(req.date, req.time, _app_timezone(req.lat, req.lng), req.lat, req.lng)
+    except Exception as e:
+        # Only the type: messages can contain input values.
+        logger.error("life period failed: %s", type(e).__name__)
+        return _app_error(422, PERIOD_ERROR)
+    lords = lambda p: {"main": p["main"], "sub": p["sub"]} if p else None
+    facts = {**found["chart"], "current": lords(found["current"]), "next": lords(found["next"])}
+    status, data = app_guide.forward("POST", "/guide/period", json.dumps(facts).encode(), None,
+                                     app_guide.client_key(client))
+    answer = json.loads(data)
+    if status != 200 or answer.get("status") not in ("writing", "ready", "failed", "limited"):
+        logger.info("life period unavailable: %s", status)
+        return _app_error(503, PERIOD_UNAVAILABLE)
+    named = lambda p: {**p, "main": life_period.NAMES[p["main"]], "sub": life_period.NAMES[p["sub"]]} if p else None
+    return JSONResponse(content={"schema_version": "aykalen-life-period-1", "status": answer["status"],
+                                 "current": named(found["current"]), "next": named(found["next"]),
+                                 "note": answer.get("note")},
+                        headers={"Cache-Control": "no-store"})
